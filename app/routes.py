@@ -1,8 +1,12 @@
 
+from decimal import Decimal
+
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
+from sqlalchemy.orm import Session
 
-from app.models import users, accounts, transactions
+from app.models import User, Account, Transaction
+from app.database import get_db
 from app.auth import (
     create_token,
     get_current_user,
@@ -29,7 +33,7 @@ class LoginRequest(BaseModel):
 
 class DepositRequest(BaseModel):
     account_number: str
-    amount: float
+    amount: Decimal
 
 
 class UserCreateRequest(BaseModel):
@@ -85,23 +89,26 @@ def auditor_required(user=Depends(get_current_user)):
 # ---------------- LOGIN ----------------
 
 @router.post("/login")
-def login(data: LoginRequest):
+def login(data: LoginRequest, db: Session = Depends(get_db)):
     logger.info("Login attempt | Username: %s", data.username)
 
-    for user in users:
-        if user["username"] == data.username:
-            if verify_password(data.password, user["password"]):
-                token = create_token(user)
+    user = db.query(User).filter(
+        User.username == data.username
+    ).first()
 
-                logger.info(
-                    "Login successful | User: %s | Role: %s",
-                    user["username"],
-                    user["role"],
-                )
+    if user and verify_password(data.password, user.password):
+        token = create_token({
+            "username": user.username,
+            "role": user.role,
+        })
 
-                return {"access_token": token}
+        logger.info(
+            "Login successful | User: %s | Role: %s",
+            user.username,
+            user.role,
+        )
 
-            break
+        return {"access_token": token}
 
     logger.warning("Login failed | Username: %s", data.username)
     raise HTTPException(status_code=401, detail="Invalid Credentials")
@@ -110,37 +117,49 @@ def login(data: LoginRequest):
 # ---------------- USER MANAGEMENT ----------------
 
 @router.get("/users")
-def get_users(user=Depends(admin_required)):
+def get_users(
+    user=Depends(admin_required),
+    db: Session = Depends(get_db),
+):
     logger.info("Admin accessed user list | User: %s", user["username"])
+
+    users = db.query(User).all()
 
     return [
         {
-            "id": u["id"],
-            "username": u["username"],
-            "role": u["role"],
+            "id": u.id,
+            "username": u.username,
+            "role": u.role,
         }
         for u in users
     ]
 
 
 @router.post("/users")
-def create_user(data: UserCreateRequest, user=Depends(admin_required)):
+def create_user(
+    data: UserCreateRequest,
+    user=Depends(admin_required),
+    db: Session = Depends(get_db),
+):
+    existing_user = db.query(User).filter(
+        User.username == data.username
+    ).first()
 
-    for existing_user in users:
-        if existing_user["username"] == data.username:
-            raise HTTPException(
-                status_code=409,
-                detail="Username Already Exists",
-            )
+    if existing_user:
+        raise HTTPException(
+            status_code=409,
+            detail="Username Already Exists",
+        )
 
-    new_user = {
-        "id": max((u["id"] for u in users), default=0) + 1,
-        "username": data.username,
-        "password": hash_password(data.password),
-        "role": data.role,
-    }
+    new_user = User(
+        username=data.username,
+        password=hash_password(data.password),
+        role=data.role,
+    )
 
-    users.append(new_user)
+    db.add(new_user)
+    db.commit()
+    db.refresh(new_user)
 
     logger.info(
         "User created | Username: %s | Role: %s | Created by: %s",
@@ -155,143 +174,204 @@ def create_user(data: UserCreateRequest, user=Depends(admin_required)):
 # ---------------- ACCOUNTS ----------------
 
 @router.get("/accounts")
-def get_accounts(user=Depends(manager_required)):
+def get_accounts(
+    user=Depends(manager_required),
+    db: Session = Depends(get_db),
+):
     logger.info("Accounts accessed | User: %s", user["username"])
-    return accounts
+
+    accounts = (
+        db.query(Account, User.username)
+        .join(User, Account.customer_id == User.id)
+        .all()
+    )
+
+    return [
+        {
+            "account_number": account.account_number,
+            "customer": username,
+            "balance": account.balance,
+        }
+        for account, username in accounts
+    ]
 
 
 @router.get("/my-account")
-def get_my_account(user=Depends(customer_required)):
+def get_my_account(
+    user=Depends(customer_required),
+    db: Session = Depends(get_db),
+):
+    account = (
+        db.query(Account)
+        .join(User, Account.customer_id == User.id)
+        .filter(User.username == user["username"])
+        .first()
+    )
 
-    for account in accounts:
-        if account["customer"] == user["username"]:
-            logger.info(
-                "Customer accessed account | User: %s",
-                user["username"],
-            )
-            return account
+    if not account:
+        raise AccountNotFoundError()
 
-    raise AccountNotFoundError()
+    logger.info(
+        "Customer accessed account | User: %s",
+        user["username"],
+    )
+
+    return {
+        "account_number": account.account_number,
+        "customer": user["username"],
+        "balance": account.balance,
+    }
 
 
 # ---------------- DEPOSIT ----------------
 
 @router.post("/deposit")
-def deposit(data: DepositRequest, user=Depends(teller_required)):
-
+def deposit(
+    data: DepositRequest,
+    user=Depends(teller_required),
+    db: Session = Depends(get_db),
+):
     logger.info(
         "Deposit initiated | User: %s | Account: %s",
         user["username"],
         data.account_number,
     )
 
-    if data.amount <= 0:
+    if not data.amount.is_finite() or data.amount <= 0:
         raise InvalidAmountError()
 
-    for account in accounts:
-        if account["account_number"] == data.account_number:
+    account = db.query(Account).filter(
+        Account.account_number == data.account_number
+    ).with_for_update().first()
 
-            account["balance"] += data.amount
+    if not account:
+        raise AccountNotFoundError()
 
-            transactions.append({
-                "account_number": data.account_number,
-                "type": "DEPOSIT",
-                "amount": data.amount,
-                "performed_by": user["username"],
-            })
+    account.balance += data.amount
 
-            logger.info(
-                "Deposit successful | User: %s | Account: %s",
-                user["username"],
-                data.account_number,
-            )
+    transaction = Transaction(
+        account_id=account.id,
+        type="DEPOSIT",
+        amount=data.amount,
+        performed_by=user["username"],
+    )
 
-            transaction_logger.info(
-                "DEPOSIT SUCCESS | User: %s | Account: %s | "
-                "Amount: %.2f | Balance: %.2f",
-                user["username"],
-                data.account_number,
-                data.amount,
-                account["balance"],
-            )
+    db.add(transaction)
+    db.commit()
+    db.refresh(account)
 
-            return {
-                "message": "Deposit Successful",
-                "new_balance": account["balance"],
-            }
+    logger.info(
+        "Deposit successful | User: %s | Account: %s",
+        user["username"],
+        data.account_number,
+    )
 
-    raise AccountNotFoundError()
+    transaction_logger.info(
+        "DEPOSIT SUCCESS | User: %s | Account: %s | Amount: %.2f | Balance: %.2f",
+        user["username"],
+        data.account_number,
+        data.amount,
+        account.balance,
+    )
+
+    return {
+        "message": "Deposit Successful",
+        "new_balance": account.balance,
+    }
 
 
 # ---------------- WITHDRAWAL ----------------
 
 @router.post("/withdraw")
-def withdraw(data: DepositRequest, user=Depends(teller_required)):
-
+def withdraw(
+    data: DepositRequest,
+    user=Depends(teller_required),
+    db: Session = Depends(get_db),
+):
     logger.info(
         "Withdrawal initiated | User: %s | Account: %s",
         user["username"],
         data.account_number,
     )
 
-    if data.amount <= 0:
+    if not data.amount.is_finite() or data.amount <= 0:
         raise InvalidAmountError()
 
-    for account in accounts:
-        if account["account_number"] == data.account_number:
+    account = db.query(Account).filter(
+        Account.account_number == data.account_number
+    ).with_for_update().first()
 
-            if account["balance"] < data.amount:
-                logger.warning(
-                    "Insufficient balance | User: %s | Account: %s | "
-                    "Requested: %.2f | Available: %.2f",
-                    user["username"],
-                    data.account_number,
-                    data.amount,
-                    account["balance"],
-                )
+    if not account:
+        raise AccountNotFoundError()
 
-                raise InsufficientBalanceError()
+    if account.balance < data.amount:
+        logger.warning(
+            "Insufficient balance | User: %s | Account: %s",
+            user["username"],
+            data.account_number,
+        )
+        raise InsufficientBalanceError()
 
-            account["balance"] -= data.amount
+    account.balance -= data.amount
 
-            transactions.append({
-                "account_number": data.account_number,
-                "type": "WITHDRAWAL",
-                "amount": data.amount,
-                "performed_by": user["username"],
-            })
+    transaction = Transaction(
+        account_id=account.id,
+        type="WITHDRAWAL",
+        amount=data.amount,
+        performed_by=user["username"],
+    )
 
-            logger.info(
-                "Withdrawal successful | User: %s | Account: %s",
-                user["username"],
-                data.account_number,
-            )
+    db.add(transaction)
+    db.commit()
+    db.refresh(account)
 
-            transaction_logger.info(
-                "WITHDRAWAL SUCCESS | User: %s | Account: %s | "
-                "Amount: %.2f | Balance: %.2f",
-                user["username"],
-                data.account_number,
-                data.amount,
-                account["balance"],
-            )
+    logger.info(
+        "Withdrawal successful | User: %s | Account: %s",
+        user["username"],
+        data.account_number,
+    )
 
-            return {
-                "message": "Withdrawal Successful",
-                "new_balance": account["balance"],
-            }
+    transaction_logger.info(
+        "WITHDRAWAL SUCCESS | User: %s | Account: %s | Amount: %.2f | Balance: %.2f",
+        user["username"],
+        data.account_number,
+        data.amount,
+        account.balance,
+    )
 
-    raise AccountNotFoundError()
+    return {
+        "message": "Withdrawal Successful",
+        "new_balance": account.balance,
+    }
 
 
 # ---------------- TRANSACTION HISTORY ----------------
 
 @router.get("/transactions")
-def get_transactions(user=Depends(auditor_required)):
-
+def get_transactions(
+    user=Depends(auditor_required),
+    db: Session = Depends(get_db),
+):
     logger.info(
         "Transaction history accessed | Auditor: %s",
         user["username"],
     )
 
-    return transactions
+    transactions = (
+        db.query(Transaction, Account.account_number)
+        .join(Account, Transaction.account_id == Account.id)
+        .order_by(Transaction.created_at.desc())
+        .all()
+    )
+
+    return [
+        {
+            "account_number": account_number,
+            "type": transaction.type,
+            "amount": transaction.amount,
+            "performed_by": transaction.performed_by,
+            "created_at": transaction.created_at,
+        }
+        for transaction, account_number in transactions
+    ]
+
