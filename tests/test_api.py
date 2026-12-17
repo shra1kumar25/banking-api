@@ -1,7 +1,9 @@
 
 from fastapi.testclient import TestClient
 from app.main import app
-
+from datetime import datetime, timedelta, timezone
+import jwt
+from app.auth import SECRET_KEY
 client = TestClient(app)
 
 
@@ -57,3 +59,21 @@ def test_manager_can_access_accounts():
 
     assert response.status_code == 200
 
+def test_expired_token():
+    token = jwt.encode(
+        {
+            "username": "admin",
+            "role": "ADMIN",
+            "exp": datetime.now(timezone.utc) - timedelta(minutes=1)
+        },
+        SECRET_KEY,
+        algorithm="HS256"
+    )
+
+    response = client.get(
+        "/users",
+        headers={"Authorization": f"Bearer {token}"}
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Token has expired"
