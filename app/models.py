@@ -1,47 +1,43 @@
-from app.auth import hash_password
+
+from sqlalchemy import Column, Integer, String, Numeric, ForeignKey, DateTime
+from sqlalchemy.orm import relationship
+from sqlalchemy.sql import func
+
+from app.database import Base
 
 
-users = [
-    {
-        "id": 1,
-        "username": "admin",
-        "password": hash_password("admin123"),
-        "role": "ADMIN"
-    },
-    {
-        "id": 2,
-        "username": "manager",
-        "password": hash_password("manager123"),
-        "role": "BANK_MANAGER"
-    },
-    {
-        "id": 3,
-        "username": "teller",
-        "password": hash_password("teller123"),
-        "role": "TELLER"
-    },
-    {
-        "id": 4,
-        "username": "john",
-        "password": hash_password("john123"),
-        "role": "CUSTOMER"
-    },
-    {
-        "id": 5,
-        "username": "auditor",
-        "password": hash_password("audit123"),
-        "role": "AUDITOR"
-    }
-]
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String(50), unique=True, nullable=False, index=True)
+    password = Column(String(255), nullable=False)
+    role = Column(String(30), nullable=False)
+
+    accounts = relationship("Account", back_populates="user")
 
 
-accounts = [
-    {
-        "account_number": "10001",
-        "customer": "john",
-        "balance": 50000
-    }
-]
+class Account(Base):
+    __tablename__ = "accounts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    account_number = Column(String(20), unique=True, nullable=False, index=True)
+    customer_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    balance = Column(Numeric(15, 2), nullable=False, default=0)
+
+    user = relationship("User", back_populates="accounts")
+    transactions = relationship("Transaction", back_populates="account")
 
 
-transactions = []
+class Transaction(Base):
+    __tablename__ = "transactions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    account_id = Column(Integer, ForeignKey("accounts.id"), nullable=False)
+    type = Column(String(20), nullable=False)
+    amount = Column(Numeric(15, 2), nullable=False)
+    performed_by = Column(String(50), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    account = relationship("Account", back_populates="transactions")
+
