@@ -1,3 +1,4 @@
+
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 
@@ -8,14 +9,23 @@ from app.auth import (
     verify_password,
     hash_password,
 )
+from app.core.logger import logger, transaction_logger
 
+from app.exceptions.custom_exceptions import (
+    InsufficientBalanceError,
+    AccountNotFoundError,
+    InvalidAmountError,
+)
 
 router = APIRouter()
 
 
-# -------------------------
-# Request Models
-# -------------------------
+# ---------------- REQUEST MODELS ----------------
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
 
 class DepositRequest(BaseModel):
     account_number: str
@@ -28,276 +38,260 @@ class UserCreateRequest(BaseModel):
     role: str
 
 
-# -------------------------
-# Role Authorization
-# -------------------------
+# ---------------- ROLE CHECKS ----------------
 
-def admin_required(user):
-
+def admin_required(user=Depends(get_current_user)):
     if user["role"] != "ADMIN":
-        raise HTTPException(
-            status_code=403,
-            detail="Admin Access Required"
-        )
+        logger.warning("Admin access denied | User: %s", user["username"])
+        raise HTTPException(status_code=403, detail="Admin Access Required")
+    return user
 
 
-def manager_required(user):
-
+def manager_required(user=Depends(get_current_user)):
     if user["role"] != "BANK_MANAGER":
-        raise HTTPException(
-            status_code=403,
-            detail="Manager Access Required"
-        )
+        logger.warning("Manager access denied | User: %s", user["username"])
+        raise HTTPException(status_code=403, detail="Manager Access Required")
+    return user
 
 
-def customer_required(user):
-
+def customer_required(user=Depends(get_current_user)):
     if user["role"] != "CUSTOMER":
-        raise HTTPException(
-            status_code=403,
-            detail="Customer Access Required"
-        )
+        logger.warning("Customer access denied | User: %s", user["username"])
+        raise HTTPException(status_code=403, detail="Customer Access Required")
+    return user
 
 
-def teller_required(user):
-
-    if user["role"] != "TELLER":
-        raise HTTPException(
-            status_code=403,
-            detail="Teller Access Required"
-        )
-
-
-def transaction_required(user):
-
+def teller_required(user=Depends(get_current_user)):
     if user["role"] not in ["BANK_MANAGER", "TELLER"]:
-        raise HTTPException(
-            status_code=403,
-            detail="Transaction Access Required"
-        )
+        logger.warning("Transaction access denied | User: %s", user["username"])
+        raise HTTPException(status_code=403, detail="Transaction Access Denied")
+    return user
 
 
-def auditor_required(user):
+def transaction_required(user=Depends(get_current_user)):
+    if user["role"] not in ["BANK_MANAGER", "TELLER"]:
+        logger.warning("Transaction access denied | User: %s", user["username"])
+        raise HTTPException(status_code=403, detail="Transaction Access Denied")
+    return user
 
+
+def auditor_required(user=Depends(get_current_user)):
     if user["role"] != "AUDITOR":
-        raise HTTPException(
-            status_code=403,
-            detail="Auditor Access Required"
-        )
+        logger.warning("Auditor access denied | User: %s", user["username"])
+        raise HTTPException(status_code=403, detail="Auditor Access Required")
+    return user
 
 
-# -------------------------
-# Login
-# -------------------------
+# ---------------- LOGIN ----------------
 
 @router.post("/login")
-def login(data: dict):
+def login(data: LoginRequest):
+    logger.info("Login attempt | Username: %s", data.username)
 
     for user in users:
-
-        if user["username"] == data["username"]:
-
-            if verify_password(
-                data["password"],
-                user["password"]
-            ):
-
+        if user["username"] == data.username:
+            if verify_password(data.password, user["password"]):
                 token = create_token(user)
 
-                return {
-                    "access_token": token
-                }
+                logger.info(
+                    "Login successful | User: %s | Role: %s",
+                    user["username"],
+                    user["role"],
+                )
+
+                return {"access_token": token}
 
             break
 
-    raise HTTPException(
-        status_code=401,
-        detail="Invalid Credentials"
-    )
+    logger.warning("Login failed | Username: %s", data.username)
+    raise HTTPException(status_code=401, detail="Invalid Credentials")
 
 
-# -------------------------
-# ADMIN - View Users
-# -------------------------
+# ---------------- USER MANAGEMENT ----------------
 
 @router.get("/users")
-def view_users(
-    user=Depends(get_current_user)
-):
+def get_users(user=Depends(admin_required)):
+    logger.info("Admin accessed user list | User: %s", user["username"])
 
-    admin_required(user)
+    return [
+        {
+            "id": u["id"],
+            "username": u["username"],
+            "role": u["role"],
+        }
+        for u in users
+    ]
 
-    safe_users = []
-
-    for item in users:
-
-        safe_users.append({
-            "id": item["id"],
-            "username": item["username"],
-            "role": item["role"]
-        })
-
-    return safe_users
-
-
-# -------------------------
-# ADMIN - Create User
-# -------------------------
 
 @router.post("/users")
-def create_user(
-    request: UserCreateRequest,
-    user=Depends(get_current_user)
-):
+def create_user(data: UserCreateRequest, user=Depends(admin_required)):
 
-    admin_required(user)
+    for existing_user in users:
+        if existing_user["username"] == data.username:
+            raise HTTPException(
+                status_code=409,
+                detail="Username Already Exists",
+            )
 
     new_user = {
-        "id": len(users) + 1,
-        "username": request.username,
-        "password": hash_password(request.password),
-        "role": request.role
+        "id": max((u["id"] for u in users), default=0) + 1,
+        "username": data.username,
+        "password": hash_password(data.password),
+        "role": data.role,
     }
 
     users.append(new_user)
 
-    return {
-        "message": "User Created Successfully",
-        "user": {
-            "id": new_user["id"],
-            "username": new_user["username"],
-            "role": new_user["role"]
-        }
-    }
+    logger.info(
+        "User created | Username: %s | Role: %s | Created by: %s",
+        data.username,
+        data.role,
+        user["username"],
+    )
+
+    return {"message": "User Created Successfully"}
 
 
-# -------------------------
-# BANK MANAGER - View Accounts
-# -------------------------
+# ---------------- ACCOUNTS ----------------
 
 @router.get("/accounts")
-def view_accounts(
-    user=Depends(get_current_user)
-):
-
-    manager_required(user)
-
+def get_accounts(user=Depends(manager_required)):
+    logger.info("Accounts accessed | User: %s", user["username"])
     return accounts
 
 
-# -------------------------
-# CUSTOMER - Own Account
-# -------------------------
-
 @router.get("/my-account")
-def my_account(
-    user=Depends(get_current_user)
-):
-
-    customer_required(user)
+def get_my_account(user=Depends(customer_required)):
 
     for account in accounts:
-
         if account["customer"] == user["username"]:
-
+            logger.info(
+                "Customer accessed account | User: %s",
+                user["username"],
+            )
             return account
 
-    raise HTTPException(
-        status_code=404,
-        detail="Account Not Found"
-    )
+    raise AccountNotFoundError()
 
 
-# -------------------------
-# BANK MANAGER + TELLER
-# Deposit
-# -------------------------
+# ---------------- DEPOSIT ----------------
 
 @router.post("/deposit")
-def deposit(
-    request: DepositRequest,
-    user=Depends(get_current_user)
-):
+def deposit(data: DepositRequest, user=Depends(teller_required)):
 
-    transaction_required(user)
+    logger.info(
+        "Deposit initiated | User: %s | Account: %s",
+        user["username"],
+        data.account_number,
+    )
+
+    if data.amount <= 0:
+        raise InvalidAmountError()
 
     for account in accounts:
+        if account["account_number"] == data.account_number:
 
-        if account["account_number"] == request.account_number:
-
-            account["balance"] += request.amount
+            account["balance"] += data.amount
 
             transactions.append({
-                "account_number": account["account_number"],
+                "account_number": data.account_number,
                 "type": "DEPOSIT",
-                "amount": request.amount,
-                "performed_by": user["username"]
+                "amount": data.amount,
+                "performed_by": user["username"],
             })
+
+            logger.info(
+                "Deposit successful | User: %s | Account: %s",
+                user["username"],
+                data.account_number,
+            )
+
+            transaction_logger.info(
+                "DEPOSIT SUCCESS | User: %s | Account: %s | "
+                "Amount: %.2f | Balance: %.2f",
+                user["username"],
+                data.account_number,
+                data.amount,
+                account["balance"],
+            )
 
             return {
                 "message": "Deposit Successful",
-                "new_balance": account["balance"]
+                "new_balance": account["balance"],
             }
 
-    raise HTTPException(
-        status_code=404,
-        detail="Account Not Found"
-    )
+    raise AccountNotFoundError()
 
 
-# -------------------------
-# BANK MANAGER + TELLER
-# Withdraw
-# -------------------------
+# ---------------- WITHDRAWAL ----------------
 
 @router.post("/withdraw")
-def withdraw(
-    request: DepositRequest,
-    user=Depends(get_current_user)
-):
+def withdraw(data: DepositRequest, user=Depends(teller_required)):
 
-    transaction_required(user)
+    logger.info(
+        "Withdrawal initiated | User: %s | Account: %s",
+        user["username"],
+        data.account_number,
+    )
+
+    if data.amount <= 0:
+        raise InvalidAmountError()
 
     for account in accounts:
+        if account["account_number"] == data.account_number:
 
-        if account["account_number"] == request.account_number:
-
-            if request.amount > account["balance"]:
-
-                raise HTTPException(
-                    status_code=400,
-                    detail="Insufficient Funds"
+            if account["balance"] < data.amount:
+                logger.warning(
+                    "Insufficient balance | User: %s | Account: %s | "
+                    "Requested: %.2f | Available: %.2f",
+                    user["username"],
+                    data.account_number,
+                    data.amount,
+                    account["balance"],
                 )
 
-            account["balance"] -= request.amount
+                raise InsufficientBalanceError()
+
+            account["balance"] -= data.amount
 
             transactions.append({
-                "account_number": account["account_number"],
-                "type": "WITHDRAW",
-                "amount": request.amount,
-                "performed_by": user["username"]
+                "account_number": data.account_number,
+                "type": "WITHDRAWAL",
+                "amount": data.amount,
+                "performed_by": user["username"],
             })
+
+            logger.info(
+                "Withdrawal successful | User: %s | Account: %s",
+                user["username"],
+                data.account_number,
+            )
+
+            transaction_logger.info(
+                "WITHDRAWAL SUCCESS | User: %s | Account: %s | "
+                "Amount: %.2f | Balance: %.2f",
+                user["username"],
+                data.account_number,
+                data.amount,
+                account["balance"],
+            )
 
             return {
                 "message": "Withdrawal Successful",
-                "new_balance": account["balance"]
+                "new_balance": account["balance"],
             }
 
-    raise HTTPException(
-        status_code=404,
-        detail="Account Not Found"
-    )
+    raise AccountNotFoundError()
 
 
-# -------------------------
-# AUDITOR - View Transactions
-# -------------------------
+# ---------------- TRANSACTION HISTORY ----------------
 
 @router.get("/transactions")
-def view_transactions(
-    user=Depends(get_current_user)
-):
+def get_transactions(user=Depends(auditor_required)):
 
-    auditor_required(user)
+    logger.info(
+        "Transaction history accessed | Auditor: %s",
+        user["username"],
+    )
 
     return transactions
