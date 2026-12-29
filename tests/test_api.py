@@ -1,3 +1,4 @@
+from app.exceptions.custom_exceptions import DatabaseOperationError
 from sqlalchemy.exc import SQLAlchemyError
 from app.database import get_db
 from fastapi.testclient import TestClient
@@ -5,6 +6,9 @@ from app.main import app
 from datetime import datetime, timedelta, timezone
 import jwt
 from app.auth import SECRET_KEY
+import pytest
+from app.routes import commit_with_rollback
+
 
 client = TestClient(app)
 
@@ -104,3 +108,39 @@ def test_unexpected_error_handling(monkeypatch):
 
     assert response.status_code == 500
     assert response.json()["detail"] == "Internal Server Error"
+
+def test_transaction_rollback_on_commit_failure():
+    class BrokenDB:
+        rollback_called = False
+
+        def commit(self):
+            raise SQLAlchemyError("Commit failed")
+
+        def rollback(self):
+            self.rollback_called = True
+
+    db = BrokenDB()
+
+    with pytest.raises(DatabaseOperationError):
+        commit_with_rollback(db)
+
+    assert db.rollback_called is True
+
+
+def test_transaction_rollback_failure():
+    class BrokenDB:
+        rollback_called = False
+
+        def commit(self):
+            raise SQLAlchemyError("Commit failed")
+
+        def rollback(self):
+            self.rollback_called = True
+            raise SQLAlchemyError("Rollback failed")
+
+    db = BrokenDB()
+
+    with pytest.raises(DatabaseOperationError):
+        commit_with_rollback(db)
+
+    assert db.rollback_called is True

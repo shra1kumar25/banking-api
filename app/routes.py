@@ -4,6 +4,7 @@ from decimal import Decimal
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.models import User, Account, Transaction
 from app.database import get_db
@@ -19,9 +20,29 @@ from app.exceptions.custom_exceptions import (
     InsufficientBalanceError,
     AccountNotFoundError,
     InvalidAmountError,
+    DatabaseOperationError,
 )
 
 router = APIRouter()
+
+
+# ---------------- TRANSACTION COMMIT WITH ROLLBACK ----------------
+
+def commit_with_rollback(db: Session):
+    try:
+        db.commit()
+
+    except SQLAlchemyError as exc:
+        logger.exception("Database commit failed")
+
+        try:
+            db.rollback()
+        except SQLAlchemyError:
+            logger.exception("Database rollback failed")
+
+        raise DatabaseOperationError(
+            "Database transaction failed"
+        ) from exc
 
 
 # ---------------- REQUEST MODELS ----------------
@@ -158,7 +179,7 @@ def create_user(
     )
 
     db.add(new_user)
-    db.commit()
+    commit_with_rollback(db)
     db.refresh(new_user)
 
     logger.info(
@@ -257,7 +278,7 @@ def deposit(
     )
 
     db.add(transaction)
-    db.commit()
+    commit_with_rollback(db)
     db.refresh(account)
 
     logger.info(
@@ -322,7 +343,7 @@ def withdraw(
     )
 
     db.add(transaction)
-    db.commit()
+    commit_with_rollback(db)
     db.refresh(account)
 
     logger.info(
@@ -374,4 +395,3 @@ def get_transactions(
         }
         for transaction, account_number in transactions
     ]
-
