@@ -87,3 +87,4 @@ jobs:
           tags: |
             ghcr.io/shra1kumar25/banking-api:latest
             ghcr.io/shra1kumar25/banking-api:${{ github.sha }}
+

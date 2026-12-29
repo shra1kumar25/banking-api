@@ -1,3 +1,4 @@
+
 services:
   db:
     image: postgres:18
@@ -18,7 +19,7 @@ services:
       retries: 10
 
   api:
-    build: .
+    image: ghcr.io/shra1kumar25/banking-api:latest
     container_name: banking-api
     restart: unless-stopped
     env_file:
@@ -34,3 +35,4 @@ services:
 
 volumes:
   banking_data:
+
